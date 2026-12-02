@@ -1,0 +1,3 @@
+# 统一换行符：仓库内文本一律存为 LF
+# 否则 Windows 检出成 CRLF 后，Dockerfile 里的续行符 "\" 会带上 \r，构建时报找不到命令
+* text=auto eol=lf

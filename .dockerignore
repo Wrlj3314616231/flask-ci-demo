@@ -1,0 +1,11 @@
+# 构建上下文瘦身：这些文件不进镜像，既减小体积也避免泄漏本地环境
+.git
+.github
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+tests
+report.xml
+*.md
+deploy

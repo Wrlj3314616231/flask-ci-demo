@@ -1,0 +1,202 @@
+# ============================================================================
+# GitHub Actions CI/CD 流水线
+# 触发：push 到 main 分支（或手动 Run workflow）
+# 阶段：单元测试 → 构建并推送镜像 → self-hosted runner 上部署 → 健康检查
+# ============================================================================
+name: CI-CD Pipeline
+
+on:
+  push:
+    branches: ["main"]        # 只有 main 的提交才走"发布"路径
+  workflow_dispatch:          # 允许在 Actions 页面点按钮手动触发（排障用）
+
+# 最小权限原则：流水线只读仓库内容，不需要写 issues/PR，降低 Token 被滥用的风险
+permissions:
+  contents: read
+
+# 同一个分支的新提交会取消上一次仍在跑的流水线，避免两个部署任务抢同一个容器
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 镜像全名：Docker Hub 用户名来自 Secret，仓库名固定为 flask-ci-demo
+  IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/flask-ci-demo
+  CONTAINER_NAME: flask-ci-demo
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Job 1：安装依赖 + 运行单元测试（跑在 GitHub 托管的 Ubuntu 上，干净环境）
+  # --------------------------------------------------------------------------
+  test:
+    name: 1-安装依赖与单元测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"                 # 缓存 pip 下载目录，第二次起安装只需几秒
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: 运行单元测试
+        shell: bash
+        run: |
+          set -o pipefail              # 管道中 pytest 失败也能让整步失败
+          pytest -q --junitxml=report.xml | tee pytest.out
+
+      - name: 上传测试报告
+        if: always()                   # 测试失败也要上传，方便事后看是哪条用例挂了
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-report
+          path: report.xml
+          retention-days: 14
+
+      - name: 写入可视化摘要
+        if: always()
+        run: |
+          {
+            echo "### 单元测试结果"
+            echo ''
+            echo '```'
+            cat pytest.out 2>/dev/null || echo "测试未产生输出"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # --------------------------------------------------------------------------
+  # Job 2：构建 Docker 镜像并推送到 Docker Hub
+  # 只有 test 通过才会执行（needs），测试失败直接阻断发布
+  # --------------------------------------------------------------------------
+  build:
+    name: 2-构建并推送Docker镜像
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Buildx（启用 BuildKit 与远程缓存）
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 Docker Hub
+        # workflow_dispatch 手动触发时不推送镜像，也就无需登录
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: 生成镜像标签与元数据
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest
+            type=sha,format=short,prefix=sha-
+
+      - name: 构建并推送镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha          # 复用上次构建的层缓存
+          cache-to: type=gha,mode=max
+
+      - name: 写入可视化摘要
+        run: |
+          {
+            echo "### 镜像构建结果"
+            echo ''
+            echo '| 项目 | 值 |'
+            echo '|---|---|'
+            echo "| 镜像 | ${{ env.IMAGE_NAME }} |"
+            echo "| 标签 | latest / sha-${GITHUB_SHA::7} |"
+            echo "| 触发方式 | ${{ github.event_name }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # --------------------------------------------------------------------------
+  # Job 3：部署到服务器（本机注册的 self-hosted runner）
+  # 用 environment: production 会在仓库 Deployments 里留下部署记录，便于截图
+  # --------------------------------------------------------------------------
+  deploy:
+    name: 3-部署到服务器
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 15
+
+    environment:
+      name: production
+      url: http://localhost:5000
+
+    steps:
+      - name: 拉取最新镜像
+        shell: pwsh
+        run: docker pull "${env:IMAGE_NAME}:latest"
+
+      - name: 停止并删除旧容器
+        # 第一次部署时容器不存在，docker stop 会报错，这里允许失败继续
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          docker stop "${env:CONTAINER_NAME}"
+          docker rm "${env:CONTAINER_NAME}"
+
+      - name: 启动新容器
+        shell: pwsh
+        # APP_VERSION 注入本次提交 SHA，访问 /version 即可确认部署的是哪一版
+        run: docker run -d --name "${env:CONTAINER_NAME}" --restart unless-stopped -p 5000:5000 -e APP_VERSION="$env:GITHUB_SHA" "${env:IMAGE_NAME}:latest"
+
+      - name: 健康检查（最多重试 20 次）
+        shell: pwsh
+        run: |
+          $url = "http://localhost:5000/healthz"
+          for ($i = 1; $i -le 20; $i++) {
+            try {
+              $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 3
+              if ($resp.StatusCode -eq 200) {
+                Write-Host "第 $i 次探活成功：$($resp.Content)"
+                exit 0
+              }
+            } catch {
+              Start-Sleep -Seconds 2
+            }
+          }
+          Write-Host "健康检查失败，输出容器日志："
+          docker logs "${env:CONTAINER_NAME}"
+          exit 1
+
+      - name: 输出容器状态
+        shell: pwsh
+        run: |
+          docker ps --filter "name=${env:CONTAINER_NAME}" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+          docker image inspect "${env:IMAGE_NAME}:latest" --format "镜像ID={{.Id}}"
+
+      - name: 写入可视化摘要
+        shell: pwsh
+        run: |
+          $md = @'
+          ### 部署完成
+          | 项目 | 值 |
+          |---|---|
+          | 镜像 | `latest` |
+          | 提交 | `${{ github.sha }}` |
+          | 访问地址 | http://localhost:5000 |
+          | 健康检查 | /healthz 返回 200 |
+          '@
+          $md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append

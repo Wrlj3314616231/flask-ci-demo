@@ -1,0 +1,9 @@
+# Python 产物
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# 测试报告（CI 里由 artifact 保存，不必入库）
+report.xml
