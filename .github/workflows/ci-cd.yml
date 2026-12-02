@@ -148,8 +148,15 @@ jobs:
 
     steps:
       - name: 拉取最新镜像
+        # 国内直连 registry-1.docker.io 会被重置/超时，改从可用的镜像加速器拉取，再打回标准镜像名，
+        # 后续步骤仍然使用 <用户名>/flask-ci-demo:latest，不依赖加速器
+        env:
+          REGISTRY_MIRROR: docker.1ms.run
         shell: powershell
-        run: docker pull "${env:IMAGE_NAME}:latest"
+        run: |
+          $src = "${env:REGISTRY_MIRROR}/${env:IMAGE_NAME}:latest"
+          docker pull $src
+          docker tag $src "${env:IMAGE_NAME}:latest"
 
       - name: 停止并删除旧容器
         # 第一次部署时容器不存在，docker stop 会报错，这里允许失败继续
