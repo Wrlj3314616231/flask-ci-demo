@@ -139,6 +139,8 @@ jobs:
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 15
+    # 本机未安装 PowerShell 7，pwsh 不在 PATH，runner 会报 pwsh: command not found；
+    # 因此下面全部使用 Windows 自带的 powershell（5.1），语法只用到 $env: / Invoke-WebRequest，两者通用
 
     environment:
       name: production
@@ -146,24 +148,24 @@ jobs:
 
     steps:
       - name: 拉取最新镜像
-        shell: pwsh
+        shell: powershell
         run: docker pull "${env:IMAGE_NAME}:latest"
 
       - name: 停止并删除旧容器
         # 第一次部署时容器不存在，docker stop 会报错，这里允许失败继续
-        shell: pwsh
+        shell: powershell
         continue-on-error: true
         run: |
           docker stop "${env:CONTAINER_NAME}"
           docker rm "${env:CONTAINER_NAME}"
 
       - name: 启动新容器
-        shell: pwsh
+        shell: powershell
         # APP_VERSION 注入本次提交 SHA，访问 /version 即可确认部署的是哪一版
         run: docker run -d --name "${env:CONTAINER_NAME}" --restart unless-stopped -p 5000:5000 -e APP_VERSION="$env:GITHUB_SHA" "${env:IMAGE_NAME}:latest"
 
       - name: 健康检查（最多重试 20 次）
-        shell: pwsh
+        shell: powershell
         run: |
           $url = "http://localhost:5000/healthz"
           for ($i = 1; $i -le 20; $i++) {
@@ -182,13 +184,13 @@ jobs:
           exit 1
 
       - name: 输出容器状态
-        shell: pwsh
+        shell: powershell
         run: |
           docker ps --filter "name=${env:CONTAINER_NAME}" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
           docker image inspect "${env:IMAGE_NAME}:latest" --format "镜像ID={{.Id}}"
 
       - name: 写入可视化摘要
-        shell: pwsh
+        shell: powershell
         run: |
           $md = @'
           ### 部署完成
