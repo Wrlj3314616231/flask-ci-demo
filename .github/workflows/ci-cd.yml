@@ -173,20 +173,23 @@ jobs:
 
       - name: 健康检查（最多重试 20 次）
         shell: powershell
+        # 注意：这一段脚本必须保持纯 ASCII。runner 把脚本写成不带 BOM 的 UTF-8，
+        # 而 Windows PowerShell 5.1 按 ANSI(GBK) 解析，中文全角标点的字节可能吃掉后面的引号，
+        # 导致 The string is missing the terminator 这类解析错误。
         run: |
           $url = "http://localhost:5000/healthz"
           for ($i = 1; $i -le 20; $i++) {
             try {
               $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 3
               if ($resp.StatusCode -eq 200) {
-                Write-Host "第 $i 次探活成功：$($resp.Content)"
+                Write-Host "health check OK on attempt $i : $($resp.Content)"
                 exit 0
               }
             } catch {
               Start-Sleep -Seconds 2
             }
           }
-          Write-Host "健康检查失败，输出容器日志："
+          Write-Host "health check failed, dumping container logs:"
           docker logs "${env:CONTAINER_NAME}"
           exit 1
 
@@ -194,18 +197,18 @@ jobs:
         shell: powershell
         run: |
           docker ps --filter "name=${env:CONTAINER_NAME}" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
-          docker image inspect "${env:IMAGE_NAME}:latest" --format "镜像ID={{.Id}}"
+          docker image inspect "${env:IMAGE_NAME}:latest" --format "image-id={{.Id}}"
 
       - name: 写入可视化摘要
         shell: powershell
         run: |
           $md = @'
-          ### 部署完成
-          | 项目 | 值 |
+          ### Deploy completed
+          | item | value |
           |---|---|
-          | 镜像 | `latest` |
-          | 提交 | `${{ github.sha }}` |
-          | 访问地址 | http://localhost:5000 |
-          | 健康检查 | /healthz 返回 200 |
+          | image | `latest` |
+          | commit | `${{ github.sha }}` |
+          | url | http://localhost:5000 |
+          | health | /healthz returned 200 |
           '@
           $md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
